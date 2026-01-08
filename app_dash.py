@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path
 from typing import Optional
+import time
 
 import dash
 import dash_bootstrap_components as dbc
@@ -273,13 +274,31 @@ app.layout = dbc.Container([
                             ], style={'display': 'none'}),
                             
                             dbc.Button("Clear All Annotations", id='clear-annot-btn', color="danger", size="sm", className="w-100"),
+                            html.Div(id='annotations-list', className='mt-2'),
                         ], title="Annotations", item_id="annotations"),
                     ], start_collapsed=True, always_open=True, flush=True),
                     html.Hr(),
                     
                     dbc.Accordion([
                         dbc.AccordionItem([
-                            dbc.Input(id='percentiles', placeholder='Percentiles (e.g., 10,90)', value='10,90'),
+                            dbc.Input(id='percentiles', placeholder='Percentiles (e.g., 10,90)', value='10,90', className='mb-2'),
+                            dcc.Dropdown(
+                                id='time-group',
+                                options=[
+                                    {'label': 'No time grouping', 'value': 'none'},
+                                    {'label': 'Hour of Day (0-23)', 'value': 'hour_of_day'},
+                                    {'label': 'Hour', 'value': 'H'},
+                                    {'label': 'Day', 'value': 'D'},
+                                    {'label': 'Week', 'value': 'W'},
+                                    {'label': 'Month', 'value': 'M'},
+                                    {'label': 'Quarter', 'value': 'Q'},
+                                    {'label': 'Year', 'value': 'Y'},
+                                ],
+                                value='none',
+                                clearable=False,
+                                className='mb-2'
+                            ),
+                            dbc.Button("Clear selection / zoom", id='clear-select-btn', color='secondary', size='sm', className='w-100'),
                         ], title="Statistics", item_id="statistics"),
                     ], start_collapsed=True, always_open=True, flush=True),
                     html.Hr(),
@@ -360,11 +379,12 @@ app.layout = dbc.Container([
     dcc.Store(id='working-data'),
     dcc.Store(id='filename'),
     dcc.Store(id='annotations-store', data={'text': [], 'shapes': []}),
+    dcc.Store(id='selection-revision', data=0),
+    dcc.Store(id='clear-select-trigger', data=0),
+    dcc.Store(id='removed-outliers', data={}),
 ], fluid=True)
 
-
 # Callbacks
-
 @app.callback(
     [Output('sheet-name', 'options'),
      Output('sheet-name', 'value')],
@@ -625,6 +645,8 @@ def update_series_controls(value_cols):
      Input('legend-pos', 'value'),
      Input('layout-overrides', 'value'),
      Input('annotations-store', 'data'),
+    Input('selection-revision', 'data'),
+    Input('clear-select-trigger', 'data'),
      Input({'type': 'series-color', 'index': dash.dependencies.ALL}, 'value'),
      Input({'type': 'series-alpha', 'index': dash.dependencies.ALL}, 'value'),
      Input({'type': 'line-style', 'index': dash.dependencies.ALL}, 'value'),
@@ -637,6 +659,7 @@ def update_series_controls(value_cols):
 def update_plot(data, x_col, value_cols, trace_type, x_title, y_title, y2_title,
                 bg_color, bg_alpha, paper_color, paper_alpha, grid_color, grid_alpha,
                 show_xgrid, show_ygrid, legend_pos, layout_overrides, annotations,
+                selection_revision, clear_trigger,
                 colors, alphas, line_styles, markers, y_axes, show_lines, show_markers):
     """Update the main plot."""
     if not data or not value_cols or not x_col:
@@ -736,40 +759,49 @@ def update_plot(data, x_col, value_cols, trace_type, x_title, y_title, y2_title,
         except:
             pass
     
+    # Apply selection/axes reset controls
+    if selection_revision is not None:
+        layout_kwargs['selectionrevision'] = selection_revision
+    if clear_trigger not in (None, 0):
+        layout_kwargs.setdefault('xaxis', {}).update({'autorange': True})
+        layout_kwargs.setdefault('yaxis', {}).update({'autorange': True})
+
     fig.update_layout(**layout_kwargs)
     
     # Add annotations
     if annotations:
         # Text annotations
         for annot in annotations.get('text', []):
-            fig.add_annotation(
-                x=annot['x'],
-                y=annot['y'],
-                text=annot['text'],
-                showarrow=True,
-                arrowhead=2,
-                font={'size': annot['size'], 'color': annot['color']}
-            )
+            if annot.get('visible', True):
+                fig.add_annotation(
+                    x=annot['x'],
+                    y=annot['y'],
+                    text=annot['text'],
+                    showarrow=True,
+                    arrowhead=2,
+                    font={'size': annot['size'], 'color': annot['color']}
+                )
         
         # Shape annotations
         for shape in annotations.get('shapes', []):
-            shape_config = {
-                'type': shape['type'],
-                'x0': shape['x0'],
-                'y0': shape['y0'],
-                'x1': shape['x1'],
-                'y1': shape['y1'],
-                'line': {'color': shape['color'], 'width': 2},
-                'fillcolor': shape['color'],
-                'opacity': shape['alpha']
-            }
-            fig.add_shape(**shape_config)
+            if shape.get('visible', True):
+                shape_config = {
+                    'type': shape['type'],
+                    'x0': shape['x0'],
+                    'y0': shape['y0'],
+                    'x1': shape['x1'],
+                    'y1': shape['y1'],
+                    'line': {'color': shape['color'], 'width': 2},
+                    'fillcolor': shape['color'],
+                    'opacity': shape['alpha']
+                }
+                fig.add_shape(**shape_config)
     
     return fig
 
 
 @app.callback(
-    Output('annotations-store', 'data'),
+    Output('annotations-store', 'data', allow_duplicate=True),
     [Input('add-text-btn', 'n_clicks'),
      Input('add-shape-btn', 'n_clicks'),
      Input('clear-annot-btn', 'n_clicks')],
@@ -810,7 +842,8 @@ def update_annotations(add_text_clicks, add_shape_clicks, clear_clicks,
             'x': annot_x,
             'y': float(annot_y),
             'size': int(annot_size) if annot_size else 12,
-            'color': annot_color
+            'color': annot_color,
+            'visible': True
         })
     
     elif trigger_id == 'add-shape-btn' and shape_x0 and shape_y0:
@@ -843,7 +876,8 @@ def update_annotations(add_text_clicks, add_shape_clicks, clear_clicks,
                 'y0': float(shape_y0),
                 'y1': float(shape_y1) if shape_y1 else float(shape_y0),
                 'color': shape_color,
-                'alpha': shape_alpha
+                'alpha': shape_alpha,
+                'visible': True
             }
         annotations['shapes'].append(shape_config)
     
@@ -851,29 +885,100 @@ def update_annotations(add_text_clicks, add_shape_clicks, clear_clicks,
 
 
 @app.callback(
+    Output('annotations-list', 'children'),
+    Input('annotations-store', 'data')
+)
+def render_annotations_list(data):
+    items = []
+    data = data or {'text': [], 'shapes': []}
+    # Text items
+    for i, t in enumerate(data.get('text', [])):
+        items.append(
+            dbc.Row([
+                dbc.Col(html.Span(f"Text: '{t.get('text','')}' @ ({t.get('x')}, {t.get('y')})", className='small'), width=8),
+                dbc.Col(dbc.Checkbox(id={'type':'annot-visible','kind':'text','index':i}, value=t.get('visible', True), label='Show'), width=2),
+                dbc.Col(dbc.Button('Delete', id={'type':'annot-delete','kind':'text','index':i}, color='danger', size='sm'), width=2),
+            ], className='align-items-center mb-1')
+        )
+    # Shape items
+    for i, s in enumerate(data.get('shapes', [])):
+        items.append(
+            dbc.Row([
+                dbc.Col(html.Span(f"Shape: {s.get('type')} x0={s.get('x0')} y0={s.get('y0')} x1={s.get('x1')} y1={s.get('y1')}", className='small'), width=8),
+                dbc.Col(dbc.Checkbox(id={'type':'annot-visible','kind':'shape','index':i}, value=s.get('visible', True), label='Show'), width=2),
+                dbc.Col(dbc.Button('Delete', id={'type':'annot-delete','kind':'shape','index':i}, color='danger', size='sm'), width=2),
+            ], className='align-items-center mb-1')
+        )
+    if not items:
+        return html.Div('No annotations yet', className='text-muted small')
+    return html.Div(items)
+
+
+@app.callback(
+    Output('annotations-store', 'data', allow_duplicate=True),
+    [Input({'type':'annot-visible','kind': dash.dependencies.ALL, 'index': dash.dependencies.ALL}, 'value'),
+     Input({'type':'annot-delete','kind': dash.dependencies.ALL, 'index': dash.dependencies.ALL}, 'n_clicks')],
+    State('annotations-store', 'data'),
+    prevent_initial_call=True
+)
+def handle_annotation_actions(visible_values, delete_clicks, data):
+    ctx = callback_context
+    if not ctx.triggered:
+        return data
+    data = data or {'text': [], 'shapes': []}
+    trig = ctx.triggered[0]['prop_id'].split('.')[0]
+    try:
+        trig_id = json.loads(trig)
+    except Exception:
+        return data
+    kind = trig_id.get('kind')
+    idx = trig_id.get('index')
+    if trig_id.get('type') == 'annot-visible':
+        new_val = ctx.triggered[0].get('value', True)
+        if kind == 'text' and 0 <= idx < len(data.get('text', [])):
+            data['text'][idx]['visible'] = bool(new_val)
+        if kind == 'shape' and 0 <= idx < len(data.get('shapes', [])):
+            data['shapes'][idx]['visible'] = bool(new_val)
+    elif trig_id.get('type') == 'annot-delete':
+        if kind == 'text' and 0 <= idx < len(data.get('text', [])):
+            data['text'].pop(idx)
+        if kind == 'shape' and 0 <= idx < len(data.get('shapes', [])):
+            data['shapes'].pop(idx)
+    return data
+
+
+@app.callback(
     [Output('annot-x', 'value'),
      Output('annot-y', 'value'),
      Output('shape-x0', 'value'),
-     Output('shape-y0', 'value')],
+     Output('shape-y0', 'value'),
+     Output('shape-x1', 'value'),
+     Output('shape-y1', 'value')],
     Input('ts-plot', 'clickData'),
     State('annot-mode', 'value'),
+    State('shape-x0', 'value'),
+    State('shape-y0', 'value'),
+    State('shape-x1', 'value'),
+    State('shape-y1', 'value'),
     prevent_initial_call=True
 )
-def update_annotation_position(click_data, mode):
+def update_annotation_position(click_data, mode, sx0, sy0, sx1, sy1):
     """Update annotation X/Y from plot click based on mode."""
     if not click_data or 'points' not in click_data:
-        return dash.no_update, dash.no_update, dash.no_update, dash.no_update
+        return dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update, dash.no_update
     
     point = click_data['points'][0]
     x_val = str(point.get('x', ''))
     y_val = point.get('y', '')
     
     if mode == 'text':
-        # Update text annotation inputs
-        return x_val, y_val, dash.no_update, dash.no_update
+        return x_val, y_val, dash.no_update, dash.no_update, dash.no_update, dash.no_update
     else:
-        # Update shape annotation inputs (first click sets x0/y0)
-        return dash.no_update, dash.no_update, x_val, y_val
+        # If first corner not set, set x0/y0; else set x1/y1
+        if not sx0 or not sy0:
+            return dash.no_update, dash.no_update, x_val, y_val, dash.no_update, dash.no_update
+        else:
+            return dash.no_update, dash.no_update, dash.no_update, dash.no_update, x_val, y_val
 
 
 @app.callback(
@@ -884,6 +989,19 @@ def update_annotation_position(click_data, mode):
 def store_plot_relayout(relayout_data):
     """Store plot zoom/pan state for visible area statistics."""
     return relayout_data
+
+
+@app.callback(
+    [Output('selection-revision', 'data'),
+     Output('clear-select-trigger', 'data')],
+    Input('clear-select-btn', 'n_clicks'),
+    State('selection-revision', 'data'),
+    prevent_initial_call=True
+)
+def clear_selection(n_clicks, current_rev):
+    """Increment selection revision to clear selections and trigger axes reset."""
+    new_rev = (current_rev or 0) + 1
+    return new_rev, time.time()
 
 
 @app.callback(
@@ -979,12 +1097,14 @@ def sync_range_slider(display_values):
      Input('value-cols', 'value'),
      Input('percentiles', 'value'),
      Input('stats-visible-only', 'value'),
-     Input('plot-relayout-data', 'data')],
+     Input('plot-relayout-data', 'data'),
+     Input('ts-plot', 'selectedData'),
+     Input('time-group', 'value')],
     [State('stats-by-category', 'value'),
      State('stats-x-range', 'value')],
     prevent_initial_call=True
 )
-def update_stats_table(data, x_col, value_cols, percentiles_str, visible_only, relayout_data, by_category, x_range):
+def update_stats_table(data, x_col, value_cols, percentiles_str, visible_only, relayout_data, selected_data, time_group, by_category, x_range):
     """Update statistics table with grouping and filtering options."""
     if not data:
         return html.Div("No data loaded", className="text-muted")
@@ -995,32 +1115,43 @@ def update_stats_table(data, x_col, value_cols, percentiles_str, visible_only, r
     if not cols:
         return html.Div("No numeric columns selected", className="text-muted")
     
-    # Filter by visible area if requested
-    if visible_only and relayout_data and x_col:
-        x_range_keys = ['xaxis.range[0]', 'xaxis.range[1]', 'xaxis.range']
+    # Filter by selected area (box/lasso) or visible area if requested
+    if visible_only and x_col:
         x_min, x_max = None, None
-        
-        for key in x_range_keys:
-            if key in relayout_data:
-                if key == 'xaxis.range':
-                    x_min, x_max = relayout_data[key]
-                else:
-                    if x_min is None and 'xaxis.range[0]' in relayout_data:
-                        x_min = relayout_data['xaxis.range[0]']
-                    if x_max is None and 'xaxis.range[1]' in relayout_data:
-                        x_max = relayout_data['xaxis.range[1]']
-        
+        # Prefer selection ranges if present
+        if selected_data:
+            try:
+                if 'range' in selected_data and 'x' in selected_data['range']:
+                    x_min, x_max = selected_data['range']['x']
+                elif 'lassoPoints' in selected_data and 'x' in selected_data['lassoPoints']:
+                    xs = selected_data['lassoPoints']['x']
+                    x_min, x_max = min(xs), max(xs)
+                elif 'points' in selected_data and selected_data['points']:
+                    xs = [p.get('x') for p in selected_data['points'] if p.get('x') is not None]
+                    if xs:
+                        x_min, x_max = min(xs), max(xs)
+            except Exception:
+                pass
+        # Fallback to relayout (zoom) ranges
+        if (x_min is None or x_max is None) and relayout_data:
+            x_range_keys = ['xaxis.range[0]', 'xaxis.range[1]', 'xaxis.range']
+            for key in x_range_keys:
+                if key in relayout_data:
+                    if key == 'xaxis.range':
+                        x_min, x_max = relayout_data[key]
+                    else:
+                        x_min = relayout_data.get('xaxis.range[0]', x_min)
+                        x_max = relayout_data.get('xaxis.range[1]', x_max)
+        # Apply range filter
         if x_min is not None and x_max is not None:
             x_series = coerce_datetime(df[x_col])
             try:
-                # Try to parse as datetime if x_min/x_max are strings
                 if isinstance(x_min, str):
                     x_min = pd.to_datetime(x_min)
                 if isinstance(x_max, str):
                     x_max = pd.to_datetime(x_max)
                 df = df[(x_series >= x_min) & (x_series <= x_max)]
             except Exception:
-                # Fallback to numeric comparison
                 try:
                     df = df[(x_series >= float(x_min)) & (x_series <= float(x_max))]
                 except Exception:
@@ -1044,6 +1175,23 @@ def update_stats_table(data, x_col, value_cols, percentiles_str, visible_only, r
     
     percentiles = parse_percentiles(percentiles_str)
     
+    # Time grouping
+    if time_group and time_group != 'none' and x_col:
+        try:
+            x_dt = coerce_datetime(df[x_col])
+            if time_group == 'hour_of_day':
+                # Group by hour of day (0-23)
+                df = df.assign(__tg=x_dt.dt.hour)
+                group_key = '__tg'
+            else:
+                # Use pandas period for standard time groupings
+                df = df.assign(__tg=x_dt.dt.to_period(time_group).dt.to_timestamp())
+                group_key = '__tg'
+        except Exception:
+            group_key = None
+    else:
+        group_key = None
+
     # Group by category if requested
     if by_category and x_col:
         x_series = df[x_col]
@@ -1076,6 +1224,26 @@ def update_stats_table(data, x_col, value_cols, percentiles_str, visible_only, r
                     ]
                 )
     
+    # Time grouped statistics
+    if group_key:
+        grouped_tables = []
+        for gval, gdf in df.groupby(group_key):
+            if len(gdf) > 0:
+                desc = gdf[cols].describe(percentiles=percentiles).reset_index()
+                desc.rename(columns={'index': 'stat'}, inplace=True)
+                desc.insert(0, 'group', str(gval))
+                grouped_tables.append(desc)
+        if grouped_tables:
+            combined = pd.concat(grouped_tables, ignore_index=True)
+            return dash_table.DataTable(
+                id='stats-datatable',
+                data=combined.to_dict('records'),
+                columns=[{'name': i, 'id': i} for i in combined.columns],
+                style_table={'overflowX': 'auto'},
+                style_cell={'textAlign': 'left', 'padding': '10px'},
+                style_header={'backgroundColor': 'rgb(230, 230, 230)', 'fontWeight': 'bold'}
+            )
+
     # Default: overall statistics
     desc = df[cols].describe(percentiles=percentiles).reset_index()
     desc.rename(columns={'index': 'stat'}, inplace=True)
@@ -1302,10 +1470,11 @@ def update_data_table(data):
      Input('close-modal', 'n_clicks')],
     [State('analysis-modal', 'is_open'),
      State('working-data', 'data'),
-     State('analysis-target', 'value')],
+     State('analysis-target', 'value'),
+     State('removed-outliers', 'data')],
     prevent_initial_call=True
 )
-def toggle_modal(n_analyze, n_close, is_open, data, target_col):
+def toggle_modal(n_analyze, n_close, is_open, data, target_col, removed_outliers):
     """Toggle series analysis modal."""
     ctx = callback_context
     if not ctx.triggered:
@@ -1324,6 +1493,10 @@ def toggle_modal(n_analyze, n_close, is_open, data, target_col):
         s = pd.to_numeric(df[target_col], errors='coerce').dropna()
         outliers, lower, upper = detect_outliers(s)
         
+        # Get removed outliers for this column
+        removed_outliers = removed_outliers or {}
+        removed_for_col = removed_outliers.get(target_col, [])
+        
         # Stats
         stats_df = s.describe().to_frame(name=target_col).reset_index()
         stats_table = dash_table.DataTable(
@@ -1333,9 +1506,35 @@ def toggle_modal(n_analyze, n_close, is_open, data, target_col):
             style_header={'backgroundColor': 'rgb(230, 230, 230)', 'fontWeight': 'bold'}
         )
         
-        # Outliers
-        outlier_info = f"Found {len(outliers)} outlier(s)" if not outliers.empty else "No outliers found"
+        # Outliers info
         outlier_bounds = f"IQR bounds: {lower:.3f} to {upper:.3f}" if not np.isnan(lower) else "Outlier bounds unavailable"
+        
+        # Build outlier list UI
+        outlier_items = []
+        if not outliers.empty:
+            for idx, val in outliers.items():
+                outlier_items.append(
+                    dbc.Row([
+                        dbc.Col(html.Span(f"Index {idx}: {val:.4f}", className='small'), width=8),
+                        dbc.Col(dbc.Button('Remove', id={'type': 'remove-outlier', 'col': target_col, 'idx': int(idx)}, 
+                                          color='warning', size='sm'), width=4),
+                    ], className='align-items-center mb-1')
+                )
+        
+        outlier_section = html.Div([
+            html.H6("Outliers", className="mt-3"),
+            html.P(outlier_bounds, className="text-muted small"),
+            html.Div([
+                dbc.ButtonGroup([
+                    dbc.Button(f"Remove All ({len(outliers)})", id='remove-all-outliers', color='danger', size='sm', disabled=outliers.empty),
+                    dbc.Button(f"Restore Removed ({len(removed_for_col)})", id='restore-outliers', color='success', size='sm', disabled=len(removed_for_col)==0),
+                ], className='mb-2')
+            ]) if not outliers.empty or removed_for_col else None,
+            html.Div(outlier_items) if outlier_items else html.P("No outliers detected", className='text-muted small'),
+            html.Div([
+                html.P(f"Removed outliers: {len(removed_for_col)}", className='text-info small mt-2') if removed_for_col else None
+            ])
+        ])
         
         # Plot
         fig = go.Figure()
@@ -1345,10 +1544,9 @@ def toggle_modal(n_analyze, n_close, is_open, data, target_col):
         fig.update_layout(height=400, margin={'l': 40, 'r': 40, 't': 40, 'b': 40})
         
         body = html.Div([
-            html.H6(outlier_bounds),
-            html.P(outlier_info, className="text-info"),
-            html.H6("Statistics", className="mt-3"),
+            html.H6("Statistics", className="mt-2"),
             stats_table,
+            outlier_section,
             html.H6("Visualization", className="mt-3"),
             dcc.Graph(figure=fig)
         ])
@@ -1356,6 +1554,80 @@ def toggle_modal(n_analyze, n_close, is_open, data, target_col):
         return True, f"Series: {target_col}", body
     
     return is_open, '', ''
+
+
+@app.callback(
+    [Output('working-data', 'data', allow_duplicate=True),
+     Output('removed-outliers', 'data', allow_duplicate=True)],
+    [Input({'type': 'remove-outlier', 'col': dash.dependencies.ALL, 'idx': dash.dependencies.ALL}, 'n_clicks'),
+     Input('remove-all-outliers', 'n_clicks'),
+     Input('restore-outliers', 'n_clicks')],
+    [State('working-data', 'data'),
+     State('analysis-target', 'value'),
+     State('removed-outliers', 'data'),
+     State('x-col', 'value')],
+    prevent_initial_call=True
+)
+def manage_outliers(remove_individual, remove_all, restore, data, target_col, removed_outliers, x_col):
+    """Remove or restore outliers from the working dataset."""
+    ctx = callback_context
+    if not ctx.triggered or not data or not target_col:
+        return dash.no_update, dash.no_update
+    
+    trigger = ctx.triggered[0]['prop_id'].split('.')[0]
+    df = pd.read_json(io.StringIO(data), orient='split')
+    removed_outliers = removed_outliers or {}
+    
+    if target_col not in df:
+        return dash.no_update, dash.no_update
+    
+    # Get current outliers
+    s = pd.to_numeric(df[target_col], errors='coerce')
+    s_clean = s.dropna()
+    outliers, _, _ = detect_outliers(s_clean)
+    
+    if 'remove-outlier' in trigger:
+        # Remove individual outlier
+        try:
+            trig_id = json.loads(trigger)
+            idx_to_remove = trig_id['idx']
+            if idx_to_remove in df.index:
+                # Store the removed row
+                if target_col not in removed_outliers:
+                    removed_outliers[target_col] = []
+                removed_outliers[target_col].append(df.loc[idx_to_remove].to_dict())
+                # Remove from working data
+                df = df.drop(idx_to_remove)
+        except Exception:
+            return dash.no_update, dash.no_update
+    
+    elif trigger == 'remove-all-outliers':
+        # Remove all outliers
+        if not outliers.empty:
+            if target_col not in removed_outliers:
+                removed_outliers[target_col] = []
+            for idx in outliers.index:
+                if idx in df.index:
+                    removed_outliers[target_col].append(df.loc[idx].to_dict())
+            df = df.drop(outliers.index, errors='ignore')
+    
+    elif trigger == 'restore-outliers':
+        # Restore all removed outliers for this column
+        if target_col in removed_outliers and removed_outliers[target_col]:
+            restored_rows = pd.DataFrame(removed_outliers[target_col])
+            df = pd.concat([df, restored_rows], ignore_index=False)
+            # Sort by x-column if it exists and is datetime, otherwise sort by index
+            if x_col and x_col in df.columns:
+                try:
+                    df[x_col] = pd.to_datetime(df[x_col])
+                    df = df.sort_values(by=x_col)
+                except Exception:
+                    df = df.sort_index()
+            else:
+                df = df.sort_index()
+            removed_outliers[target_col] = []
+    
+    return df.to_json(date_format='iso', orient='split'), removed_outliers
 
 
 if __name__ == '__main__':
